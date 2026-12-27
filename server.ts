@@ -174,9 +174,18 @@ async function startServer() {
     }
 
     try {
+      const supportsThinkingLevel =
+        DEFAULT_MODEL === 'gemini-helium' ||
+        DEFAULT_MODEL.startsWith('gemini-4-') ||
+        DEFAULT_MODEL.startsWith('gemini-3');
+
       const ai = new GoogleGenAI({
         apiKey: process.env.GEMINI_API_KEY,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        httpOptions: {
+          timeout: 28_000,
+          retryOptions: { attempts: 1 },
+          headers: { 'User-Agent': 'aistudio-build' },
+        },
       });
 
       const prompt = buildUserPrompt(
@@ -185,12 +194,19 @@ async function startServer() {
         question
       );
 
-      const interaction = await ai.interactions.create({
-        model: DEFAULT_MODEL,
-        input: prompt,
-        system_instruction: SYSTEM_INSTRUCTION,
-        store: false,
-      });
+      const interaction = await ai.interactions.create(
+        {
+          model: DEFAULT_MODEL,
+          input: prompt,
+          system_instruction: SYSTEM_INSTRUCTION,
+          ...(supportsThinkingLevel ? { generation_config: { thinking_level: 'low' as const } } : {}),
+          store: false,
+        },
+        {
+          timeout_ms: 28_000,
+          maxRetries: 0,
+        }
+      );
 
       const outputText = interaction.output_text?.trim();
       if (!outputText) {
@@ -207,6 +223,19 @@ async function startServer() {
         generatedAt: new Date().toISOString(),
       });
     } catch (err) {
+      const e = err as { status?: number; name?: string } | undefined;
+      const raw = err instanceof Error ? err.message : '';
+      if (
+        e?.status === 408 ||
+        e?.status === 504 ||
+        e?.name === 'AbortError' ||
+        /timeout|timed out|abort/i.test(raw)
+      ) {
+        res.status(504).json({
+          error: `Gemini model "${DEFAULT_MODEL}" took too long to respond. Please retry or use a faster model.`,
+        });
+        return;
+      }
       const mapped = extractSafeErrorMessage(err);
       res.status(mapped.status).json({ error: mapped.message });
     }

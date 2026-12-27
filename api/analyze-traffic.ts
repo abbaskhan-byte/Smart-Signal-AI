@@ -77,7 +77,18 @@ export default async function handler(req: VercelReq, res: VercelRes): Promise<v
     return;
   }
 
-  const body = req.body;
+  const rawBody = req.body;
+  let body: Record<string, unknown> | undefined;
+  if (typeof rawBody === 'string') {
+    try {
+      body = JSON.parse(rawBody) as Record<string, unknown>;
+    } catch {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+  } else {
+    body = rawBody;
+  }
   if (!body || typeof body !== 'object') {
     res.status(400).json({ error: 'Invalid JSON request body.' });
     return;
@@ -108,19 +119,34 @@ export default async function handler(req: VercelReq, res: VercelRes): Promise<v
   }
 
   const prompt = buildUserPrompt(actionType, serializedContext, question);
+  const supportsThinkingLevel =
+    DEFAULT_MODEL === 'gemini-helium' ||
+    DEFAULT_MODEL.startsWith('gemini-4-') ||
+    DEFAULT_MODEL.startsWith('gemini-3');
 
   try {
     const ai = new GoogleGenAI({
       apiKey: key,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      httpOptions: {
+        timeout: 28_000,
+        retryOptions: { attempts: 1 },
+        headers: { 'User-Agent': 'aistudio-build' },
+      },
     });
 
-    const interaction = await ai.interactions.create({
-      model: DEFAULT_MODEL,
-      input: prompt,
-      system_instruction: SYSTEM_INSTRUCTION,
-      store: false,
-    });
+    const interaction = await ai.interactions.create(
+      {
+        model: DEFAULT_MODEL,
+        input: prompt,
+        system_instruction: SYSTEM_INSTRUCTION,
+        ...(supportsThinkingLevel ? { generation_config: { thinking_level: 'low' as const } } : {}),
+        store: false,
+      },
+      {
+        timeout_ms: 28_000,
+        maxRetries: 0,
+      }
+    );
 
     const analysis = interaction.output_text?.trim();
     if (!analysis) {
@@ -135,21 +161,48 @@ export default async function handler(req: VercelReq, res: VercelRes): Promise<v
       generatedAt: new Date().toISOString(),
     });
   } catch (err) {
+    const e = err as { status?: number; name?: string; message?: string } | undefined;
+    const status = typeof e?.status === 'number' ? e.status : undefined;
+    const name = typeof e?.name === 'string' ? e.name : '';
     const raw = err instanceof Error ? err.message : '';
-    if (raw.includes('API_KEY_INVALID') || /\bINVALID_ARGUMENT\b|\bstatus[:\s]+400\b|\bHTTP\s+400\b/i.test(raw)) {
-      res.status(400).json({
-        error: 'The configured Gemini API key was rejected or the request format was invalid.',
+
+    if (
+      status === 408 ||
+      status === 504 ||
+      name === 'AbortError' ||
+      /timeout|timed out|abort/i.test(raw)
+    ) {
+      res.status(504).json({
+        error: `Gemini model "${DEFAULT_MODEL}" took too long to respond. Try again, or set GEMINI_MODEL to a faster model such as gemini-3.5-flash-lite.`,
       });
       return;
     }
-    if (raw.includes('RESOURCE_EXHAUSTED') || /\bstatus[:\s]+429\b|\bHTTP\s+429\b/i.test(raw)) {
+    if (status === 401 || raw.includes('API_KEY_INVALID') || status === 400 || /\bINVALID_ARGUMENT\b|\bstatus[:\s]+400\b|\bHTTP\s+400\b/i.test(raw)) {
+      res.status(status === 401 ? 401 : 400).json({
+        error: `The configured Gemini API key was rejected or the request for model "${DEFAULT_MODEL}" was invalid.`,
+      });
+      return;
+    }
+    if (status === 403 || raw.includes('PERMISSION_DENIED') || /\bstatus[:\s]+403\b|\bHTTP\s+403\b/i.test(raw)) {
+      res.status(403).json({
+        error: `Permission denied by the Gemini API for model "${DEFAULT_MODEL}". Verify your GEMINI_API_KEY permissions.`,
+      });
+      return;
+    }
+    if (status === 404 || raw.includes('NOT_FOUND') || /\bstatus[:\s]+404\b|\bHTTP\s+404\b/i.test(raw)) {
+      res.status(404).json({
+        error: `Configured Gemini model "${DEFAULT_MODEL}" was not found. Update GEMINI_MODEL in Vercel Environment Variables and redeploy.`,
+      });
+      return;
+    }
+    if (status === 429 || raw.includes('RESOURCE_EXHAUSTED') || /\bstatus[:\s]+429\b|\bHTTP\s+429\b/i.test(raw)) {
       res.status(429).json({
         error: 'Gemini API rate limit or quota exceeded. Please wait briefly and retry.',
       });
       return;
     }
     res.status(502).json({
-      error: 'Unable to reach Gemini AI service. Core simulation and Q-Learning remain functional.',
+      error: `Unable to reach Gemini model "${DEFAULT_MODEL}"${status ? ` (HTTP ${status})` : ''}. Core simulation and Q-Learning remain functional.`,
     });
   }
 }

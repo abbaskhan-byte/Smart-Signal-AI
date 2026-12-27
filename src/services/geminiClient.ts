@@ -38,7 +38,7 @@ export async function requestTrafficAnalysis(payload: {
   question?: string;
 }): Promise<AnalystResponse> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 45000);
+  const timeout = setTimeout(() => controller.abort(), 60000);
   try {
     const res = await fetch('/api/analyze-traffic', {
       method: 'POST',
