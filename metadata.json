@@ -1,0 +1,6 @@
+{
+  "name": "SmartSignal AI",
+  "description": "Intelligent traffic signal optimization and decision-support platform powered by tabular Q-Learning reinforcement learning and Gemini traffic analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
